@@ -34,6 +34,7 @@ type UpdateMsg struct {
 var feedParser *gofeed.Parser
 var lastQuery time.Time
 var cache ArticleCache
+var failedFetches = make(map[string]uint)
 
 func SetlastQuery() {
 	lastQuery = time.Now()
@@ -70,13 +71,22 @@ func GetArticlesForUser(userID int64, old uint) (news []Article) {
 
 	news = make([]Article, 0)
 
-	oldestTimestamp := GetlastQuery().Truncate(config.GetUpdatePeriod()).Add(-config.GetUpdatePeriod())
-
 	for _, feed := range feedEntries {
 		oldArticles := old
 
 		// Get the articles for this feed in the cache
-		articles, _ := cache.Get(feed.FeedURL)
+		articles, _ := cache.GetTimestamp(feed.FeedURL)
+
+		failed, _ := cache.GetFail(feed.FeedURL)
+		previousFailed, _ := cache.GetPreviousFail(feed.FeedURL)
+
+		missedPeriods := failed
+		if failed == 0 {
+			missedPeriods = previousFailed
+		}
+
+		oldestTimestamp := time.Now().Truncate(config.GetUpdatePeriod())
+		oldestTimestamp = oldestTimestamp.Add(-config.GetUpdatePeriod() * time.Duration(missedPeriods+1))
 
 		for _, article := range articles {
 			if old == 0 {
@@ -148,6 +158,8 @@ func CacheFeedArticlesFromFeed(feedURL string) {
 	feed, feedErr := feedParser.ParseURL(feedURL)
 
 	if feedErr != nil {
+		failed, _ := cache.GetFail(feedURL)
+		cache.SetFail(feedURL, failed+1)
 		log.Println("Error fetching " + feedURL + ": " + feedErr.Error())
 		return
 	}
@@ -178,8 +190,10 @@ func CacheFeedArticlesFromFeed(feedURL string) {
 
 	if len(arts) > 0 {
 		link, _ := SanitizeFeedURL(feedURL)
-		cache.Set(link, arts)
+		cache.SetTimestamp(link, arts)
 	}
+
+	cache.SetFail(feedURL, 0)
 }
 
 func FetchAllFeeds() {
