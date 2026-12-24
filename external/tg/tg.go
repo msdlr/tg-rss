@@ -148,6 +148,7 @@ func handleSubYTCommand(ctx context.Context, b *bot.Bot, update *models.Update) 
 }
 
 func handlePullCommand(ctx context.Context, b *bot.Bot, update *models.Update) {
+	rss.FetchUserFeeds(update.Message.Chat.ID)
 	messages := rss.GetArticlesForUser(update.Message.Chat.ID, 0)
 	if len(messages) == 0 {
 		msg := "No news for " + config.GetUpdatePeriod().String()

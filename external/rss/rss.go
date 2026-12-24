@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"sort"
 	"strings"
 	"sync"
 	"tg-rss/config"
@@ -66,7 +67,8 @@ func GetArticlesForUser(userID int64, old uint) (news []Article) {
 	feedEntries, err := db.GetUserFeeds(userID)
 
 	if err != nil {
-		log.Println("Error retrieving user subscriptions")
+		log.Println("Error retrieving user subscriptions:", err)
+		return []Article{}
 	}
 
 	news = make([]Article, 0)
@@ -75,10 +77,15 @@ func GetArticlesForUser(userID int64, old uint) (news []Article) {
 		oldArticles := old
 
 		// Get the articles for this feed in the cache
-		articles, _ := cache.GetTimestamp(feed.FeedURL)
+		feedURL, err := SanitizeFeedURL(feed.FeedURL)
+		if err != nil {
+			log.Println("Error sanitizing feed URL:", err)
+			continue
+		}
+		articles, _ := cache.GetTimestamp(feedURL)
 
-		failed, _ := cache.GetFail(feed.FeedURL)
-		previousFailed, _ := cache.GetPreviousFail(feed.FeedURL)
+		failed, _ := cache.GetFail(feedURL)
+		previousFailed, _ := cache.GetPreviousFail(feedURL)
 
 		missedPeriods := failed
 		if failed == 0 {
@@ -88,20 +95,23 @@ func GetArticlesForUser(userID int64, old uint) (news []Article) {
 		oldestTimestamp := time.Now().Truncate(config.GetUpdatePeriod())
 		oldestTimestamp = oldestTimestamp.Add(-config.GetUpdatePeriod() * time.Duration(missedPeriods+1))
 
-		for _, article := range articles {
-			if old == 0 {
-				if article.Timestamp.After(oldestTimestamp) {
-					news = append(news, article)
-				} else {
-					break
-				}
-			} else if oldArticles > 0 {
-				oldArticles--
-				news = append(news, article)
-			}
-		}
+		news = append(news, selectArticles(articles, oldArticles, oldestTimestamp)...)
 	}
 	return
+}
+
+func selectArticles(articles []Article, old uint, oldestTimestamp time.Time) []Article {
+	selected := make([]Article, 0)
+	for _, article := range articles {
+		if old == 0 {
+			if article.Timestamp.After(oldestTimestamp) {
+				selected = append(selected, article)
+			}
+		} else if uint(len(selected)) < old {
+			selected = append(selected, article)
+		}
+	}
+	return selected
 }
 
 func FormatNewsHTML(news []Article) []string {
@@ -153,21 +163,36 @@ func FormatNewsHTML(news []Article) []string {
 }
 
 func CacheFeedArticlesFromFeed(feedURL string) {
+	cacheKey, err := SanitizeFeedURL(feedURL)
+	if err != nil {
+		log.Println("Error sanitizing feed URL:", err)
+		return
+	}
+
 	arts := []Article{}
 
 	feed, feedErr := feedParser.ParseURL(feedURL)
 
 	if feedErr != nil {
-		failed, _ := cache.GetFail(feedURL)
-		cache.SetFail(feedURL, failed+1)
+		failed, _ := cache.GetFail(cacheKey)
+		cache.SetFail(cacheKey, failed+1)
 		log.Println("Error fetching " + feedURL + ": " + feedErr.Error())
 		return
 	}
 
 	for _, article := range feed.Items {
+		timestamp := article.PublishedParsed
+		if timestamp == nil {
+			timestamp = article.UpdatedParsed
+		}
+		if timestamp == nil {
+			log.Printf("Skipping article without a published or updated timestamp in %s", feedURL)
+			continue
+		}
+
 		newArticle := Article{
 			URL:         article.Link,
-			Timestamp:   *article.PublishedParsed,
+			Timestamp:   *timestamp,
 			Title:       article.Title,
 			Description: article.Description,
 			FeedTitle:   feed.Title,
@@ -188,12 +213,11 @@ func CacheFeedArticlesFromFeed(feedURL string) {
 		arts = append(arts, newArticle)
 	}
 
-	if len(arts) > 0 {
-		link, _ := SanitizeFeedURL(feedURL)
-		cache.SetTimestamp(link, arts)
-	}
-
-	cache.SetFail(feedURL, 0)
+	sort.SliceStable(arts, func(i, j int) bool {
+		return arts[i].Timestamp.After(arts[j].Timestamp)
+	})
+	cache.SetTimestamp(cacheKey, arts)
+	cache.SetFail(cacheKey, 0)
 }
 
 func FetchAllFeeds() {
@@ -203,6 +227,20 @@ func FetchAllFeeds() {
 		return
 	}
 
+	fetchFeeds(feeds)
+}
+
+func FetchUserFeeds(userID int64) {
+	feeds, err := db.GetUserFeeds(userID)
+	if err != nil {
+		log.Println("Error retrieving user subscriptions:", err)
+		return
+	}
+
+	fetchFeeds(feeds)
+}
+
+func fetchFeeds(feeds []db.Feed) {
 	var wg sync.WaitGroup
 	wg.Add(len(feeds))
 
