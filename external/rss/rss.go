@@ -47,7 +47,7 @@ func SetlastQuery() {
 func GetlastQuery() time.Time {
 	lastQueryMu.RLock()
 	defer lastQueryMu.RUnlock()
-	return lastQuery
+	return lastQuery.Truncate(config.GetUpdatePeriod())
 }
 
 func InitCache() {
@@ -75,12 +75,12 @@ func GetArticlesForUser(userID int64, old uint) (news []Article) {
 		log.Println("Error retrieving user subscriptions:", err)
 		return []Article{}
 	}
-	pollTime := GetlastQuery().Truncate(config.GetUpdatePeriod())
+
+	news = make([]Article, 0)
+	pollTime := GetlastQuery()
 	if pollTime.IsZero() {
 		pollTime = time.Now().Truncate(config.GetUpdatePeriod())
 	}
-
-	news = make([]Article, 0)
 
 	for _, feed := range feedEntries {
 		oldArticles := old
