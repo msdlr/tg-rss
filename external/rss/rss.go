@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"sort"
 	"strings"
 	"sync"
 	"tg-rss/config"
@@ -33,13 +34,25 @@ type UpdateMsg struct {
 
 var feedParser *gofeed.Parser
 var lastQuery time.Time
+var lastQueryMu sync.RWMutex
+var cache ArticleCache
+var failedFetches = make(map[string]uint)
 
 func SetlastQuery() {
+	lastQueryMu.Lock()
+	defer lastQueryMu.Unlock()
 	lastQuery = time.Now()
 }
 
 func GetlastQuery() time.Time {
-	return lastQuery
+	lastQueryMu.RLock()
+	defer lastQueryMu.RUnlock()
+	return lastQuery.Truncate(config.GetUpdatePeriod())
+}
+
+func InitCache() {
+	cache = *(NewArticleCache())
+	FetchAllFeeds()
 }
 
 func InitFeedParser() {
@@ -59,81 +72,54 @@ func GetArticlesForUser(userID int64, old uint) (news []Article) {
 	feedEntries, err := db.GetUserFeeds(userID)
 
 	if err != nil {
-		log.Println("Error retrieving user subscriptions")
+		log.Println("Error retrieving user subscriptions:", err)
+		return []Article{}
 	}
 
 	news = make([]Article, 0)
-
-	artChan := make(chan Article, len(feedEntries))
-
-	var wg sync.WaitGroup
-	wg.Add(len(feedEntries))
-
-	for _, feedEntry := range feedEntries {
-		go func(c chan<- Article, wg *sync.WaitGroup) {
-			defer wg.Done()
-
-			var oldPosts uint = 0
-			feed, err := feedParser.ParseURL(feedEntry.FeedURL)
-			if err != nil {
-				// Timeout
-				log.Println("Skipping source " + feedEntry.FeedURL + ": " + err.Error())
-				return
-			}
-
-			for _, article := range feed.Items {
-				newArticle := Article{
-					URL:         article.Link,
-					Timestamp:   *article.PublishedParsed,
-					Title:       article.Title,
-					Description: article.Description,
-					FeedTitle:   feed.Title,
-				}
-
-				// Detect links and remove them from the title
-				newArticle.Title = func(s string) string {
-					result := s
-
-					for _, word := range strings.Fields(s) {
-						if strings.HasPrefix(word, "https://") {
-							result = strings.Replace(result, word, "[link]", 1)
-						}
-					}
-
-					return result
-				}(newArticle.Title)
-
-				// But if the title was empty, use the URL
-				if newArticle.Title == "" {
-					newArticle.Title = strings.ReplaceAll(newArticle.URL, "https://", "")
-				}
-
-				// The oldest timestamp possible
-				lastTimestamp := time.Now().Add(-config.GetUpdatePeriod())
-
-				if newArticle.Timestamp.Before(lastTimestamp) {
-					oldPosts++
-					if oldPosts > old {
-						break
-					}
-				}
-
-				c <- newArticle
-			}
-
-		}(artChan, &wg)
+	pollTime := GetlastQuery()
+	if pollTime.IsZero() {
+		pollTime = time.Now().Truncate(config.GetUpdatePeriod())
 	}
 
-	go func() {
-		wg.Wait()
-		close(artChan)
-	}()
+	for _, feed := range feedEntries {
+		oldArticles := old
 
-	for a := range artChan {
-		news = append(news, a)
+		// Get the articles for this feed in the cache
+		feedURL, err := SanitizeFeedURL(feed.FeedURL)
+		if err != nil {
+			log.Println("Error sanitizing feed URL:", err)
+			continue
+		}
+		articles, _ := cache.GetTimestamp(feedURL)
+
+		failed, _ := cache.GetFail(feedURL)
+		previousFailed, _ := cache.GetPreviousFail(feedURL)
+
+		missedPeriods := failed
+		if failed == 0 {
+			missedPeriods = previousFailed
+		}
+
+		oldestTimestamp := pollTime.Add(-config.GetUpdatePeriod() * time.Duration(missedPeriods+1))
+
+		news = append(news, selectArticles(articles, oldArticles, oldestTimestamp)...)
 	}
 	return
+}
 
+func selectArticles(articles []Article, old uint, oldestTimestamp time.Time) []Article {
+	selected := make([]Article, 0)
+	for _, article := range articles {
+		if old == 0 {
+			if !article.Timestamp.Before(oldestTimestamp) {
+				selected = append(selected, article)
+			}
+		} else if uint(len(selected)) < old {
+			selected = append(selected, article)
+		}
+	}
+	return selected
 }
 
 func FormatNewsHTML(news []Article) []string {
@@ -184,13 +170,106 @@ func FormatNewsHTML(news []Article) []string {
 	return messages
 }
 
+func CacheFeedArticlesFromFeed(feedURL string) {
+	cacheKey, err := SanitizeFeedURL(feedURL)
+	if err != nil {
+		log.Println("Error sanitizing feed URL:", err)
+		return
+	}
+
+	arts := []Article{}
+
+	feed, feedErr := feedParser.ParseURL(feedURL)
+
+	if feedErr != nil {
+		failed, _ := cache.GetFail(cacheKey)
+		cache.SetFail(cacheKey, failed+1)
+		log.Println("Error fetching " + feedURL + ": " + feedErr.Error())
+		return
+	}
+
+	for _, article := range feed.Items {
+		timestamp := article.PublishedParsed
+		if timestamp == nil {
+			timestamp = article.UpdatedParsed
+		}
+		if timestamp == nil {
+			log.Printf("Skipping article without a published or updated timestamp in %s", feedURL)
+			continue
+		}
+
+		newArticle := Article{
+			URL:         article.Link,
+			Timestamp:   *timestamp,
+			Title:       article.Title,
+			Description: article.Description,
+			FeedTitle:   feed.Title,
+		}
+
+		title := newArticle.Title
+		for _, word := range strings.Fields(newArticle.Title) {
+			if strings.HasPrefix(word, "https://") {
+				title = strings.Replace(title, word, "[link]", 1)
+			}
+		}
+		newArticle.Title = title
+
+		if newArticle.Title == "" {
+			newArticle.Title = strings.ReplaceAll(newArticle.URL, "https://", "")
+		}
+
+		arts = append(arts, newArticle)
+	}
+
+	sort.SliceStable(arts, func(i, j int) bool {
+		return arts[i].Timestamp.After(arts[j].Timestamp)
+	})
+	cache.SetTimestamp(cacheKey, arts)
+	cache.SetFail(cacheKey, 0)
+}
+
+func FetchAllFeeds() {
+	feeds, err := db.GetAllFeeds()
+	if err != nil {
+		log.Println("Error gettings feeds from database:", err)
+		return
+	}
+
+	fetchFeeds(feeds)
+}
+
+func FetchUserFeeds(userID int64) {
+	feeds, err := db.GetUserFeeds(userID)
+	if err != nil {
+		log.Println("Error retrieving user subscriptions:", err)
+		return
+	}
+
+	fetchFeeds(feeds)
+}
+
+func fetchFeeds(feeds []db.Feed) {
+	var wg sync.WaitGroup
+	wg.Add(len(feeds))
+
+	SetlastQuery()
+	wTimeStart := time.Now()
+
+	for _, f := range feeds {
+		go func(f db.Feed) {
+			defer wg.Done()
+			CacheFeedArticlesFromFeed(f.FeedURL)
+		}(f)
+	}
+	wg.Wait()
+	log.Println("Read all feeds in " + (time.Since(wTimeStart)).String())
+}
+
 func ReadAllFeeds() (messages []UpdateMsg) {
 	users, err := db.GetAllUsers()
 	if err != nil {
 		log.Println("Error fetching users:", err)
 	}
-	SetlastQuery()
-	wTimeStart := time.Now()
 
 	var wg sync.WaitGroup
 	wg.Add(len(users))
@@ -214,7 +293,6 @@ func ReadAllFeeds() (messages []UpdateMsg) {
 		close(msgChan)
 	}()
 
-	log.Println("Read all feeds in " + (time.Since(wTimeStart)).String())
 	for msg := range msgChan {
 		messages = append(messages, msg)
 	}

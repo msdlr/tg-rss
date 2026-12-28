@@ -148,12 +148,15 @@ func handleSubYTCommand(ctx context.Context, b *bot.Bot, update *models.Update) 
 }
 
 func handlePullCommand(ctx context.Context, b *bot.Bot, update *models.Update) {
-	for _, msg := range rss.FormatNewsHTML(rss.GetArticlesForUser(update.Message.Chat.ID, 0)) {
-		if msg == "" {
-			msg = "No news for " + config.GetUpdatePeriod().String()
-		}
-
+	rss.FetchUserFeeds(update.Message.Chat.ID)
+	messages := rss.GetArticlesForUser(update.Message.Chat.ID, 0)
+	if len(messages) == 0 {
+		msg := "No news for " + config.GetUpdatePeriod().String()
 		SendMessageHTML(update.Message.Chat.ID, msg)
+	} else {
+		for _, msg := range rss.FormatNewsHTML(messages) {
+			SendMessageHTML(update.Message.Chat.ID, msg)
+		}
 	}
 }
 
@@ -175,7 +178,7 @@ func handleLatestCommand(ctx context.Context, b *bot.Bot, update *models.Update)
 	user := update.Message.Chat.ID
 	arts := rss.GetArticlesForUser(user, config.GetMaxOldArticles())
 
-	for _, msg := range rss.FormatNewsHTML(rss.GetArticlesForUser(update.Message.Chat.ID, 0)) {
+	for _, msg := range rss.FormatNewsHTML(arts) {
 		if len(arts) > 0 {
 			SendMessageHTML(update.Message.Chat.ID, msg)
 		}
@@ -249,6 +252,9 @@ func handleSubCommand(ctx context.Context, b *bot.Bot, update *models.Update) {
 
 		// Cross the user and the feed
 		subErr := db.Subscribe(update.Message.Chat.ID, feedID)
+
+		// Cache articles
+		rss.CacheFeedArticlesFromFeed(url)
 
 		if subErr != nil {
 			log.Println("Error adding subscription")
