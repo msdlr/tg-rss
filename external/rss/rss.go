@@ -34,14 +34,19 @@ type UpdateMsg struct {
 
 var feedParser *gofeed.Parser
 var lastQuery time.Time
+var lastQueryMu sync.RWMutex
 var cache ArticleCache
 var failedFetches = make(map[string]uint)
 
 func SetlastQuery() {
+	lastQueryMu.Lock()
+	defer lastQueryMu.Unlock()
 	lastQuery = time.Now()
 }
 
 func GetlastQuery() time.Time {
+	lastQueryMu.RLock()
+	defer lastQueryMu.RUnlock()
 	return lastQuery
 }
 
@@ -70,6 +75,10 @@ func GetArticlesForUser(userID int64, old uint) (news []Article) {
 		log.Println("Error retrieving user subscriptions:", err)
 		return []Article{}
 	}
+	pollTime := GetlastQuery().Truncate(config.GetUpdatePeriod())
+	if pollTime.IsZero() {
+		pollTime = time.Now().Truncate(config.GetUpdatePeriod())
+	}
 
 	news = make([]Article, 0)
 
@@ -92,8 +101,7 @@ func GetArticlesForUser(userID int64, old uint) (news []Article) {
 			missedPeriods = previousFailed
 		}
 
-		oldestTimestamp := time.Now().Truncate(config.GetUpdatePeriod())
-		oldestTimestamp = oldestTimestamp.Add(-config.GetUpdatePeriod() * time.Duration(missedPeriods+1))
+		oldestTimestamp := pollTime.Add(-config.GetUpdatePeriod() * time.Duration(missedPeriods+1))
 
 		news = append(news, selectArticles(articles, oldArticles, oldestTimestamp)...)
 	}
@@ -104,7 +112,7 @@ func selectArticles(articles []Article, old uint, oldestTimestamp time.Time) []A
 	selected := make([]Article, 0)
 	for _, article := range articles {
 		if old == 0 {
-			if article.Timestamp.After(oldestTimestamp) {
+			if !article.Timestamp.Before(oldestTimestamp) {
 				selected = append(selected, article)
 			}
 		} else if uint(len(selected)) < old {
