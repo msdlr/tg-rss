@@ -101,18 +101,22 @@ func GetArticlesForUser(userID int64, old uint) (news []Article) {
 			missedPeriods = previousFailed
 		}
 
-		oldestTimestamp := pollTime.Add(-config.GetUpdatePeriod() * time.Duration(missedPeriods+1))
+		oldestTimestamp := oldestArticleTimestamp(pollTime, missedPeriods)
 
-		news = append(news, selectArticles(articles, oldArticles, oldestTimestamp)...)
+		news = append(news, selectArticles(articles, oldArticles, oldestTimestamp, pollTime)...)
 	}
 	return
 }
 
-func selectArticles(articles []Article, old uint, oldestTimestamp time.Time) []Article {
+func oldestArticleTimestamp(pollTime time.Time, missedPeriods uint16) time.Time {
+	return pollTime.Add(-config.GetUpdatePeriod() * time.Duration(missedPeriods+1))
+}
+
+func selectArticles(articles []Article, old uint, oldestTimestamp, pollTime time.Time) []Article {
 	selected := make([]Article, 0)
 	for _, article := range articles {
 		if old == 0 {
-			if !article.Timestamp.Before(oldestTimestamp) {
+			if !article.Timestamp.Before(oldestTimestamp) && article.Timestamp.Before(pollTime) {
 				selected = append(selected, article)
 			}
 		} else if uint(len(selected)) < old {
